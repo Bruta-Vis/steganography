@@ -1,106 +1,216 @@
-from PIL import Image
-import numpy as np
+"""LSB steganography for lossless images.
+
+Hides a byte payload in the least-significant bits of an image's colour
+channels. Every embedded blob is prefixed with a fixed header
+(magic + format version + payload length) so extraction reads exactly the
+right number of bits instead of guessing, and embedding refuses up front
+when the payload will not fit.
+"""
+
+from __future__ import annotations
+
 import struct
 from pathlib import Path
 
-MAGIC = b"STEG1"  # 5 bytes
-HEADER_FMT = ">I"  # 4-byte big-endian length
+import numpy as np
+from PIL import Image
+
+# --- On-image format -------------------------------------------------------
+MAGIC = b"STEG"                   # 4-byte marker identifying our payloads
+FORMAT_VERSION = 1                # bump when the on-image layout changes
+_HEADER = struct.Struct(">4sBI")  # magic (4s) | version (B) | length (I, uint32)
+HEADER_LEN = _HEADER.size         # 9 bytes
+
+__all__ = [
+    "MAGIC",
+    "FORMAT_VERSION",
+    "HEADER_LEN",
+    "StegoError",
+    "InsufficientCapacityError",
+    "InvalidStegoError",
+    "UnsupportedVersionError",
+    "capacity_bytes",
+    "check_capacity",
+    "hide",
+    "extract",
+    "main",
+]
 
 
-def _bytes_to_bits(data: bytes):
-    for b in data:
-        for i in range(8):
-            yield (b >> (7 - i)) & 1
+# --- Errors ----------------------------------------------------------------
+class StegoError(Exception):
+    """Base class for all steganography errors."""
 
 
-def _bits_to_bytes(bits_iter, n_bytes: int) -> bytes:
-    out = bytearray()
-    val = 0
-    count = 0
-    for bit in bits_iter:
-        val = (val << 1) | (bit & 1)
-        count += 1
-        if count == 8:
-            out.append(val)
-            if len(out) == n_bytes:
-                return bytes(out)
-            val = 0
-            count = 0
-    raise ValueError("Not enough bits to reconstruct bytes")
+class InsufficientCapacityError(StegoError):
+    """The cover image cannot hold the header plus payload."""
 
 
-def _flatten_pixels(img: Image.Image) -> np.ndarray:
-    if img.mode not in ("RGB", "RGBA"):
-        img = img.convert("RGBA")
-    arr = np.array(img, dtype=np.uint8)
-    flat = arr.reshape(-1)  # Flatten all channels
-    return arr, flat
+class InvalidStegoError(StegoError):
+    """The image does not contain a valid stego header, or is truncated."""
 
 
-def hide(cover_path: str, payload_path: str, out_path: str):
-    img = Image.open(cover_path)
-    arr, flat = _flatten_pixels(img)
+class UnsupportedVersionError(StegoError):
+    """The header's format version is not supported by this build."""
 
-    payload = Path(payload_path).read_bytes()
-    header = MAGIC + struct.pack(HEADER_FMT, len(payload))
-    data = header + payload
-    needed_bits = len(data) * 8
 
-    if needed_bits > flat.size:
-        raise ValueError(
-            "Cover too small. Need {} bits, have {}.".format(needed_bits, flat.size)
+# --- Channel selection -----------------------------------------------------
+def _usable_channels(img: Image.Image, use_alpha: bool = False) -> int:
+    """Number of colour channels we will actually write LSBs into."""
+    if img.mode == "P":
+        raise StegoError("palette-mode (P) images are unsupported; convert to RGB first")
+    bands = img.getbands()
+    usable = len(bands)
+    if not use_alpha and "A" in bands and usable > 1:
+        usable -= 1  # leave the alpha channel untouched by default
+    return usable
+
+
+def _embeddable_indices(
+    img: Image.Image, arr: np.ndarray, use_alpha: bool = False
+) -> np.ndarray:
+    """Flat indices (into ``arr.reshape(-1)``) of every writable channel byte."""
+    bands = img.getbands()
+    n_bands = len(bands)
+    n_pixels = arr.shape[0] * arr.shape[1]
+    if use_alpha or "A" not in bands or n_bands == 1:
+        return np.arange(n_pixels * n_bands)
+    alpha_idx = bands.index("A")
+    offsets = np.arange(n_bands)
+    usable = offsets[offsets != alpha_idx]
+    bases = np.arange(n_pixels)[:, None] * n_bands
+    return (bases + usable[None, :]).reshape(-1)
+
+
+# --- Capacity --------------------------------------------------------------
+def capacity_bytes(
+    image: Image.Image, bits_per_channel: int = 1, use_alpha: bool = False
+) -> int:
+    """Payload bytes the image can hold after reserving the header.
+
+    Never returns a negative value: an image too small for even the header
+    reports ``0``.
+    """
+    channels = _usable_channels(image, use_alpha=use_alpha)
+    total = (image.width * image.height * channels * bits_per_channel) // 8
+    return max(0, total - HEADER_LEN)
+
+
+def check_capacity(
+    image: Image.Image,
+    payload_len: int,
+    header_len: int = HEADER_LEN,
+    bits_per_channel: int = 1,
+    use_alpha: bool = False,
+) -> None:
+    """Raise :class:`InsufficientCapacityError` if header + payload will not fit."""
+    channels = _usable_channels(image, use_alpha=use_alpha)
+    total = (image.width * image.height * channels * bits_per_channel) // 8
+    if total < header_len:
+        raise InsufficientCapacityError(
+            "header needs {} bytes but cover holds {}".format(header_len, total)
+        )
+    available = total - header_len
+    if payload_len > available:
+        raise InsufficientCapacityError(
+            "payload needs {} bytes but cover holds {}".format(payload_len, available)
         )
 
-    # Embed: clear LSB then set with data bits
-    bits = _bytes_to_bits(data)
-    mod = flat.copy()
-    for i, bit in zip(range(needed_bits), bits):
-        mod[i] = (mod[i] & 0xFE) | bit
 
-    # Put modified bytes back and save lossless
-    stego = mod.reshape(arr.shape).astype(np.uint8)
-    Image.fromarray(stego).save(out_path, format="PNG", optimize=False)
-    print("Embedded {} bytes into {}".format(len(payload), out_path))
+# --- Pixel I/O -------------------------------------------------------------
+def _load(img: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    """Return the image as a uint8 array and a flat view of it."""
+    _usable_channels(img, use_alpha=False)  # validates the mode early
+    arr = np.array(img, dtype=np.uint8)
+    return arr, arr.reshape(-1)
 
 
-def extract(stego_path: str, out_path: str):
-    img = Image.open(stego_path)
-    arr, flat = _flatten_pixels(img)
+# --- Public API ------------------------------------------------------------
+def hide(cover_path: str, payload_path: str, out_path: str) -> int:
+    """Embed ``payload_path`` into ``cover_path`` and write a PNG to ``out_path``.
 
-    # Read header first: 5 (MAGIC) + 4 (length) = 9 bytes = 72 bits
-    header_bits = (flat[i] & 1 for i in range(72))
-    header = _bits_to_bytes(header_bits, 9)
-    magic, length = header[:5], struct.unpack(HEADER_FMT, header[5:])[0]
-    if magic != MAGIC:
-        raise ValueError("Magic header not found: not a valid stego file")
+    Returns the number of payload bytes embedded.
+    """
+    with Image.open(cover_path) as img:
+        payload = Path(payload_path).read_bytes()
+        check_capacity(img, payload_len=len(payload))
 
-    total_bits = 72 + length * 8
-    if total_bits > flat.size:
-        raise ValueError("Corrupted or truncated stego image (not enough bits).")
+        header = _HEADER.pack(MAGIC, FORMAT_VERSION, len(payload))
+        data = header + payload
 
-    payload_bits = (flat[i] & 1 for i in range(72, total_bits))
-    payload = _bits_to_bytes(payload_bits, length)
-    Path(out_path).write_bytes(payload)
-    print("Extracted {} bytes to {}".format(length, out_path))
+        arr, flat = _load(img)
+        indices = _embeddable_indices(img, arr)
+        bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8))  # MSB-first
+        target = indices[: bits.size]
+
+        mod = flat.copy()
+        mod[target] = ((mod[target] & 0xFE) | bits).astype(np.uint8)
+        Image.fromarray(mod.reshape(arr.shape)).save(out_path, format="PNG")
+        return len(payload)
 
 
-if __name__ == "__main__":
+def extract(stego_path: str, out_path: str) -> int:
+    """Recover a hidden payload from ``stego_path`` and write it to ``out_path``.
+
+    Returns the number of payload bytes recovered.
+    """
+    with Image.open(stego_path) as img:
+        arr, flat = _load(img)
+        indices = _embeddable_indices(img, arr)
+
+        header_bits = HEADER_LEN * 8
+        if indices.size < header_bits:
+            raise InvalidStegoError("image too small to contain a stego header")
+
+        header = np.packbits(flat[indices[:header_bits]] & 1).tobytes()
+        magic, version, length = _HEADER.unpack(header)
+        if magic != MAGIC:
+            raise InvalidStegoError("magic marker not found: not a stego image")
+        if version != FORMAT_VERSION:
+            raise UnsupportedVersionError(
+                "unsupported stego format version {} (this build supports {})".format(
+                    version, FORMAT_VERSION
+                )
+            )
+
+        total_bits = header_bits + length * 8
+        if total_bits > indices.size:
+            raise InvalidStegoError(
+                "truncated or corrupted stego image: declared length exceeds capacity"
+            )
+
+        payload = np.packbits(flat[indices[header_bits:total_bits]] & 1).tobytes()
+        Path(out_path).write_bytes(payload)
+        return length
+
+
+# --- CLI -------------------------------------------------------------------
+def _build_parser():
     import argparse
 
-    p = argparse.ArgumentParser(description="Simple PNG LSB steganography")
+    p = argparse.ArgumentParser(prog="stego", description="PNG LSB steganography")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    h = sub.add_parser("hide", help="Hide payload in cover image")
+    h = sub.add_parser("hide", help="hide a payload file in a cover image")
     h.add_argument("cover")
     h.add_argument("payload")
     h.add_argument("out_png")
 
-    x = sub.add_parser("extract", help="Extract payload from stego image")
+    x = sub.add_parser("extract", help="extract a payload from a stego image")
     x.add_argument("stego_png")
     x.add_argument("out_file")
+    return p
 
-    args = p.parse_args()
+
+def main(argv=None) -> None:
+    args = _build_parser().parse_args(argv)
     if args.cmd == "hide":
-        hide(args.cover, args.payload, args.out_png)
+        n = hide(args.cover, args.payload, args.out_png)
+        print("Embedded {} bytes into {}".format(n, args.out_png))
     else:
-        extract(args.stego_png, args.out_file)
+        n = extract(args.stego_png, args.out_file)
+        print("Extracted {} bytes to {}".format(n, args.out_file))
+
+
+if __name__ == "__main__":
+    main()
