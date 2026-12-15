@@ -1,53 +1,86 @@
-# Stegonography Guide
+# stego
 
-Hide a text file inside a **lossless** image (e.g., PNG) using the provided `image_lsb.py` script.
+A small program for embedding a text (or any binary) file inside an image using
+**least-significant-bit (LSB) steganography**. Each hidden payload is prefixed
+with a versioned header, and embedding refuses up front if the payload will not
+fit the cover image.
 
-## Definitions
+## How it works
 
-- Steganography is the embedding of a message in another medium.
-- Least Significant Bit (LSB) steganography does this by modifying the least significant bits of pixel values to store data.
+The payload is stored in the least-significant bit of each colour channel. Every
+embedded blob begins with a 9-byte header:
 
-## Prerequisites
-- Python 3.9+
-- Install dependencies:
+| Field   | Size | Notes                                   |
+| ------- | ---- | --------------------------------------- |
+| magic   | 4 B  | `STEG`, identifies our payloads         |
+| version | 1 B  | on-image format version (currently `1`) |
+| length  | 4 B  | payload length in bytes (big-endian)    |
+
+Extraction reads the header first, verifies the magic marker and version, then
+reads exactly `length` bytes — no guessing, and a clear error on a mismatch.
+
+By default the alpha channel of RGBA images is left untouched.
+
+## Requirements
+
+- Python 3.12 (pinned via `.python-version`)
+- [uv](https://docs.astral.sh/uv/) for dependency and environment management
+
+Runtime dependencies (`pillow`, `numpy`) and the dev dependency (`pytest`) are
+declared in `pyproject.toml`.
+
+## Setup
 
 ```bash
-pip install pillow numpy
+uv sync
 ```
 
-## Files
-- `image_lsb.py` – the steganography script
-- `cover.png` – your input (lossless) image
-- `secret.txt` – the text you want to hide
-- `stego.png` – the output image containing hidden data
+`uv sync` creates `.venv/`, installs the `stego` package in editable mode, and
+writes `uv.lock`. Because the package is installed (rather than relying on the
+current directory), imports resolve no matter where you run commands from.
 
-## Step 1: Save Your Text to a File
+Dependencies were added with:
+
 ```bash
-echo "This is my secret message" > secret.txt
+uv add pillow numpy
+uv add --dev pytest
 ```
 
-## Step 2: Hide the Text in the Image
+## Usage
+
+A `stego` command is installed by `uv sync`:
+
 ```bash
-python image_lsb.py hide cover.png secret.txt stego.png
+# Hide secret.txt inside cover.png, writing stego.png
+uv run stego hide cover.png secret.txt stego.png
+
+# Recover the payload from stego.png into recovered.txt
+uv run stego extract stego.png recovered.txt
 ```
 
-**Arguments**
-- `cover.png` → input image (use PNG or another **lossless** format)
-- `secret.txt` → the file to embed
-- `stego.png` → output image with embedded payload
+Equivalently, via the module:
 
-## Step 3: Extract the Hidden Text Later
 ```bash
-python image_lsb.py extract stego.png recovered.txt
-cat recovered.txt
+uv run python -m stego.image_lsb hide cover.png secret.txt stego.png
+uv run python -m stego.image_lsb extract stego.png recovered.txt
 ```
 
-**Arguments**
-- `stego.png` → image with embedded payload
-- `recovered.txt` → output file for the extracted text
+## Testing
 
-## Notes
-- Use **lossless formats** (PNG). JPEG re-encoding will destroy simple LSB data.
-- For better secrecy, **encrypt or compress** the text before embedding so the bit pattern appears random.
-- The cover image must be large enough: it needs **8 bits per payload byte** plus a small header.
-- The visual appearance of `stego.png` should be identical to `cover.png` to the naked eye.
+```bash
+uv run pytest
+```
+
+This is the single canonical test command; it auto-syncs the environment first,
+so there is no "forgot to activate the venv" failure mode, and it runs the same
+way from any directory.
+
+## Notes and limitations
+
+- **Use a lossless format such as PNG.** JPEG re-encoding destroys the hidden
+  data.
+- Capacity is `width × height × usable_channels ÷ 8` minus the 9-byte header;
+  `hide` raises `InsufficientCapacityError` if the payload is too large.
+- For a payload whose bit pattern should look random, **encrypt or compress it
+  before embedding**.
+- The output image should look identical to the cover to the naked eye.
