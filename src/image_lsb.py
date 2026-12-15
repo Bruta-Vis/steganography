@@ -2,6 +2,7 @@ from PIL import Image
 import numpy as np
 import struct
 from pathlib import Path
+from typing import Tuple
 
 MAGIC = b"STEG1"  # 5 bytes
 HEADER_FMT = ">I"  # 4-byte big-endian length
@@ -49,19 +50,33 @@ def _usable_channels(img: Image.Image, use_alpha: bool = False) -> int:
 
 
 def _embeddable_channel_indices(
-    img: Image.Image, arr: np.ndarray, use_alpha: bool = False
+    img: Image.Image,
+    arr: np.ndarray,
+    use_alpha: bool = False,
+    start: int = 0,
+    count: int | None = None,
 ) -> np.ndarray:
     bands = img.getbands()
     n_bands = len(bands)
     n_pixels = arr.shape[0] * arr.shape[1]
     if use_alpha or "A" not in bands or n_bands == 1:
-        return np.arange(n_pixels * n_bands)
+        total_channels = n_pixels * n_bands
+        if count is None:
+            count = total_channels - start
+        return np.arange(start, start + count)
 
     alpha_idx = bands.index("A")
     channel_offsets = np.arange(n_bands)
     usable_offsets = channel_offsets[channel_offsets != alpha_idx]
-    pixel_bases = np.arange(n_pixels)[:, None] * n_bands
-    return (pixel_bases + usable_offsets[None, :]).reshape(-1)
+    usable_per_pixel = usable_offsets.size
+    total_channels = n_pixels * usable_per_pixel
+    if count is None:
+        count = total_channels - start
+
+    positions = np.arange(start, start + count)
+    pixel_bases = (positions // usable_per_pixel) * n_bands
+    offsets = usable_offsets[positions % usable_per_pixel]
+    return pixel_bases + offsets
 
 
 def capacity_bytes(
@@ -72,7 +87,7 @@ def capacity_bytes(
         image.width * image.height * usable_channels * bits_per_channel
     )
     total_capacity_bytes = total_capacity_bits // 8
-    return total_capacity_bytes - HEADER_LEN
+    return max(0, total_capacity_bytes - HEADER_LEN)
 
 
 def check_capacity(
@@ -102,7 +117,7 @@ def check_capacity(
         )
 
 
-def _flatten_pixels(img: Image.Image) -> np.ndarray:
+def _flatten_pixels(img: Image.Image) -> Tuple[np.ndarray, np.ndarray]:
     _usable_channels(img, use_alpha=False)
     arr = np.array(img, dtype=np.uint8)
     flat = arr.reshape(-1)  # Flatten all channels
@@ -117,8 +132,10 @@ def hide(cover_path: str, payload_path: str, out_path: str):
         check_capacity(img, payload_len=len(payload), header_len=HEADER_LEN)
 
         arr, flat = _flatten_pixels(img)
-        embeddable_indices = _embeddable_channel_indices(img, arr, use_alpha=False)
         needed_bits = len(data) * 8
+        embeddable_indices = _embeddable_channel_indices(
+            img, arr, use_alpha=False, start=0, count=needed_bits
+        )
 
         # Embed: clear LSB then set with data bits
         bits = _bytes_to_bits(data)
@@ -135,22 +152,30 @@ def hide(cover_path: str, payload_path: str, out_path: str):
 def extract(stego_path: str, out_path: str):
     with Image.open(stego_path) as img:
         arr, flat = _flatten_pixels(img)
-        embeddable_indices = _embeddable_channel_indices(img, arr, use_alpha=False)
 
         # Read header first
         header_bits_len = HEADER_LEN * 8
-        header_bits = (flat[i] & 1 for i in embeddable_indices[:header_bits_len])
+        header_indices = _embeddable_channel_indices(
+            img, arr, use_alpha=False, start=0, count=header_bits_len
+        )
+        header_bits = (flat[i] & 1 for i in header_indices)
         header = _bits_to_bytes(header_bits, HEADER_LEN)
         magic, length = header[:5], struct.unpack(HEADER_FMT, header[5:])[0]
         if magic != MAGIC:
             raise ValueError("Magic header not found: not a valid stego file")
 
         total_bits = header_bits_len + length * 8
-        if total_bits > embeddable_indices.size:
+        image_capacity_bits = (
+            img.width * img.height * _usable_channels(img, use_alpha=False)
+        )
+        if total_bits > image_capacity_bits:
             raise ValueError("Corrupted or truncated stego image (not enough bits).")
 
+        payload_indices = _embeddable_channel_indices(
+            img, arr, use_alpha=False, start=header_bits_len, count=length * 8
+        )
         payload_bits = (
-            flat[i] & 1 for i in embeddable_indices[header_bits_len:total_bits]
+            flat[i] & 1 for i in payload_indices
         )
         payload = _bits_to_bytes(payload_bits, length)
         Path(out_path).write_bytes(payload)

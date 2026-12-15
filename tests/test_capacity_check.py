@@ -62,6 +62,7 @@ class CapacityCheckTests(unittest.TestCase):
 
     def test_tiny_image_rejects_cleanly(self):
         img = Image.new("RGB", (1, 1))
+        self.assertEqual(capacity_bytes(img), 0)
         with self.assertRaises(InsufficientCapacityError) as err:
             check_capacity(img, payload_len=1, header_len=HEADER_LEN)
         self.assertIn("header needs", str(err.exception))
