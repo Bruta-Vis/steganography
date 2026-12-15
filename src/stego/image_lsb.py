@@ -133,9 +133,14 @@ def hide(cover_path: str, payload_path: str, out_path: str) -> int:
     """
     with Image.open(cover_path) as img:
         payload = Path(payload_path).read_bytes()
-        check_capacity(img, payload_len=len(payload))
+        payload_len = len(payload)
+        if payload_len > 0xFFFFFFFF:
+            raise StegoError(
+                "payload too large ({} bytes); max supported is 4294967295".format(payload_len)
+            )
+        check_capacity(img, payload_len=payload_len)
 
-        header = _HEADER.pack(MAGIC, FORMAT_VERSION, len(payload))
+        header = _HEADER.pack(MAGIC, FORMAT_VERSION, payload_len)
         data = header + payload
 
         arr, flat = _load(img)
