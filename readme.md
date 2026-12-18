@@ -7,7 +7,7 @@ fit the cover image.
 
 ## How it works
 
-The payload is stored in the least-significant bit of each colour channel. Every
+The payload is stored in the least-significant bit of each color channel. Every
 embedded blob begins with a 9-byte header:
 
 | Field   | Size | Notes                                   |

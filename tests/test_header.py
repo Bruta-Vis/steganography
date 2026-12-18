@@ -10,7 +10,9 @@ from stego.image_lsb import (
     FORMAT_VERSION,
     HEADER_LEN,
     MAGIC,
-    InvalidStegoError,
+    ImageTooSmallError,
+    InvalidHeaderError,
+    TruncatedPayloadError,
     UnsupportedVersionError,
     extract,
     hide,
@@ -73,20 +75,20 @@ class HeaderTests(unittest.TestCase):
             self.assertEqual(version, FORMAT_VERSION)
             self.assertEqual(length, len(payload))
 
-    def test_plain_image_has_no_valid_header(self):
+    def test_plain_image_raises_invalid_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             plain = os.path.join(tmp, "plain.png")
             out = os.path.join(tmp, "out.bin")
             Image.new("RGB", (16, 16), (1, 2, 3)).save(plain)
-            with self.assertRaises(InvalidStegoError):
+            with self.assertRaises(InvalidHeaderError):
                 extract(plain, out)
 
-    def test_image_too_small_for_header(self):
+    def test_image_too_small_raises_image_too_small(self):
         with tempfile.TemporaryDirectory() as tmp:
             tiny = os.path.join(tmp, "tiny.png")
             out = os.path.join(tmp, "out.bin")
             Image.new("RGB", (1, 1), (0, 0, 0)).save(tiny)
-            with self.assertRaises(InvalidStegoError):
+            with self.assertRaises(ImageTooSmallError):
                 extract(tiny, out)
 
     def test_unsupported_version_rejected(self):
@@ -108,7 +110,7 @@ class HeaderTests(unittest.TestCase):
             with self.assertRaises(UnsupportedVersionError):
                 extract(stego_path, out_path)
 
-    def test_truncated_stego_rejected(self):
+    def test_truncated_stego_raises_truncated_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             cover_path = os.path.join(tmp, "cover.png")
             stego_path = os.path.join(tmp, "stego.png")
@@ -125,7 +127,7 @@ class HeaderTests(unittest.TestCase):
             # length no longer fits. Exercises the length-exceeds-capacity branch.
             with Image.open(stego_path) as img:
                 img.crop((0, 0, 32, 2)).save(cropped_path)
-            with self.assertRaises(InvalidStegoError):
+            with self.assertRaises(TruncatedPayloadError):
                 extract(cropped_path, out_path)
 
 
